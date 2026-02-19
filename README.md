@@ -56,6 +56,7 @@ By utilizing SQLite's ACID guarantees and Copy-on-Write semantics, SRAM backups 
 
 
 
+# AI Disclaimer
 
 To compile this application, read more about that [here](https://mister-devel.github.io/MkDocs_MiSTer/developer/mistercompile/#general-prerequisites-for-arm-cross-compiling)
 
