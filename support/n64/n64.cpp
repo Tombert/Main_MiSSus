@@ -15,6 +15,7 @@
 #include "../../osd.h"
 #include "../../shmem.h"
 #include "../../lib/md5/md5.h"
+#include "../sram_store/sram_store.h"
 
 #include "miniz.h"
 #include "n64.h"
@@ -574,6 +575,15 @@ struct N64SaveFile {
 		user_io_file_mount(path, idx, 1, pre_size);
 		this->idx = idx;
 		save_files[idx] = this;
+
+		// SRAM store has no history for this save yet: start from the regular save file
+		// (existing progress, or the freshly formatted pak from create_if_missing).
+		if (sram_store_needs_seed(idx)) {
+			size_t sz = read_file(path, save_file_buf, 0, pre_size);
+			if (sz && !sram_store_seed(idx, save_file_buf, sz)) {
+				printf("Failed to seed SRAM store from \"%s\".\n", path);
+			}
+		}
 	}
 
 	void mount(const char* path, const char* old_path) {
@@ -1409,6 +1419,16 @@ static void write_save_file(const uint64_t sector_index, const uint32_t sector_s
 			menu_process_save();
 			FileSeek(img, file_offset, SEEK_SET);
 			FileWriteAdv(img, buffer, chunk_size);
+
+			// N64 saves bypass the generic SD write path, and the target file is not
+			// necessarily the slot the request came in on.
+			sram_store_mark_dirty(file_index);
+		}
+
+		// The save is complete once its last chunk is in. Snapshot here rather than
+		// per chunk, so partially written saves don't end up in the history.
+		if ((file_offset + chunk_size) >= (uint64_t)img->size) {
+			sram_store_flush(file_index);
 		}
 
 		// Log success if we hit the end of the file.

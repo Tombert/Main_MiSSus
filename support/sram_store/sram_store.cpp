@@ -24,6 +24,26 @@ void sram_store_after_write(uint8_t slot)
 	sqlite_sram_flush_slot(slot);
 }
 
+void sram_store_mark_dirty(uint8_t slot)
+{
+	sqlite_sram_mark_save_dirty(slot);
+}
+
+void sram_store_flush(uint8_t slot)
+{
+	sqlite_sram_flush_slot(slot);
+}
+
+bool sram_store_needs_seed(uint8_t slot)
+{
+	return sqlite_sram_needs_seed(slot);
+}
+
+bool sram_store_seed(uint8_t slot, const uint8_t *data, size_t size)
+{
+	return sqlite_sram_seed(slot, data, size);
+}
+
 void sram_store_poll()
 {
 	sqlite_sram_poll();

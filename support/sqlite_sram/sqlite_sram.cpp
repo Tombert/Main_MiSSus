@@ -1050,6 +1050,34 @@ bool sqlite_sram_mount_virtual(uint8_t slot, const char *save_path, int pre_size
 #endif
 }
 
+bool sqlite_sram_needs_seed(uint8_t slot)
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_runtime_enabled() || slot >= SQLITE_SRAM_MAX_SLOTS) return false;
+	// Only when there is no DB at all: an existing DB always wins over the plain file.
+	return g_slots[slot].enabled && !FileExists(g_slots[slot].db_path, 0);
+#else
+	(void)slot;
+	return false;
+#endif
+}
+
+bool sqlite_sram_seed(uint8_t slot, const uint8_t *data, size_t size)
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_needs_seed(slot) || !data || !size) return false;
+
+	fileTYPE *img = g_slots[slot].img;
+	if (!img || size > (size_t)img->size) return false;
+	return sqlite_sram_write_image(img, data, size);
+#else
+	(void)slot;
+	(void)data;
+	(void)size;
+	return false;
+#endif
+}
+
 void sqlite_sram_unmount_slot(uint8_t slot)
 {
 #if SQLITE_SRAM_SNAPSHOTS

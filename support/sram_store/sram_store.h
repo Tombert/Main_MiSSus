@@ -2,6 +2,7 @@
 #define SRAM_STORE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "file_io.h"
@@ -19,6 +20,10 @@ void sram_store_reset();
 void sram_store_before_mount(uint8_t slot);
 bool sram_store_mount_virtual(uint8_t slot, const char *save_path, int pre_size, fileTYPE *img);
 void sram_store_after_write(uint8_t slot);
+void sram_store_mark_dirty(uint8_t slot);
+void sram_store_flush(uint8_t slot);
+bool sram_store_needs_seed(uint8_t slot);
+bool sram_store_seed(uint8_t slot, const uint8_t *data, size_t size);
 void sram_store_poll();
 bool sram_store_ui_available();
 bool sram_store_tag_latest(const char *tag);
