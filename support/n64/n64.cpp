@@ -528,7 +528,8 @@ struct N64SaveFile {
 
 	// Return "true" if created
 	bool create_if_missing(const char* path, const char* old_path) {
-		if (FileExists(path, 0)) {
+		// A blank file created here would look newer than the stored save and get imported over it.
+		if (FileExists(path, 0) || sram_store_has_save(path)) {
 			return false;
 		}
 
@@ -575,15 +576,6 @@ struct N64SaveFile {
 		user_io_file_mount(path, idx, 1, pre_size);
 		this->idx = idx;
 		save_files[idx] = this;
-
-		// SRAM store has no history for this save yet: start from the regular save file
-		// (existing progress, or the freshly formatted pak from create_if_missing).
-		if (sram_store_needs_seed(idx)) {
-			size_t sz = read_file(path, save_file_buf, 0, pre_size);
-			if (sz && !sram_store_seed(idx, save_file_buf, sz)) {
-				printf("Failed to seed SRAM store from \"%s\".\n", path);
-			}
-		}
 	}
 
 	void mount(const char* path, const char* old_path) {
@@ -1303,7 +1295,10 @@ static void mount_save_gb(const char* old_path) {
 	}
 
 	auto save_file = new N64SaveFile(MemoryType::TPAK);
-	if (!FileExists(save_path)) {
+	if (sram_store_has_save(save_path)) {
+		// The stored save is the current one, nothing to create, convert or back up.
+	}
+	else if (!FileExists(save_path)) {
 		create_path(SAVE_DIR, core_name);
 		if (!save_file->copy_file(tpak_path, save_path, true, true)) {
 			save_file->create_if_missing(save_path, old_path);

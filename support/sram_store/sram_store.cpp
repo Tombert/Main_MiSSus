@@ -21,7 +21,6 @@ bool sram_store_mount_virtual(uint8_t slot, const char *save_path, int pre_size,
 void sram_store_after_write(uint8_t slot)
 {
 	sqlite_sram_mark_save_dirty(slot);
-	sqlite_sram_flush_slot(slot);
 }
 
 void sram_store_mark_dirty(uint8_t slot)
@@ -34,14 +33,14 @@ void sram_store_flush(uint8_t slot)
 	sqlite_sram_flush_slot(slot);
 }
 
-bool sram_store_needs_seed(uint8_t slot)
+void sram_store_flush_all()
 {
-	return sqlite_sram_needs_seed(slot);
+	sqlite_sram_flush_all();
 }
 
-bool sram_store_seed(uint8_t slot, const uint8_t *data, size_t size)
+bool sram_store_has_save(const char *save_path)
 {
-	return sqlite_sram_seed(slot, data, size);
+	return sqlite_sram_has_save(save_path);
 }
 
 void sram_store_poll()
@@ -72,4 +71,9 @@ bool sram_store_restore_tagged(int64_t snapshot_id)
 bool sram_store_delete_tagged(int64_t snapshot_id)
 {
 	return sqlite_sram_delete_tagged(snapshot_id);
+}
+
+bool sram_store_export_latest()
+{
+	return sqlite_sram_export_latest();
 }

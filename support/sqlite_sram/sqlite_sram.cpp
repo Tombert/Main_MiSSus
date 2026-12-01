@@ -3,6 +3,7 @@
 #include <time.h>
 #include <limits.h>
 #include <ctype.h>
+#include <errno.h>
 #include <algorithm>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -24,12 +25,15 @@
 #define SQLITE_SRAM_MAX_SLOTS      16
 #define SQLITE_SRAM_HISTORY_LIMIT  50
 #define SQLITE_SRAM_RETRY_MS       60000
+#define SQLITE_SRAM_QUIET_MS       400    // a save is complete once writes stop for this long
+#define SQLITE_SRAM_MAX_DEFER_MS   30000  // snapshot anyway if writes never stop
 
 struct sqlite_sram_slot_t
 {
 	bool enabled = false;
 	bool dirty = false;
 	uint32_t flush_timer = 0;
+	uint32_t force_timer = 0;
 	fileTYPE *img = nullptr;
 	char save_path[2048] = {};
 	char db_path[2080] = {};
@@ -327,7 +331,26 @@ static bool sqlite_sram_latest_matches(sqlite3 *db, const std::vector<uint8_t> &
 	return true;
 }
 
-static bool sqlite_sram_insert(sqlite3 *db, const std::vector<uint8_t> &data)
+struct sqlite_sram_import_t
+{
+	int64_t mtime_ms;
+	int64_t size;
+};
+
+static bool sqlite_sram_record_import(sqlite3 *db, const sqlite_sram_import_t &import)
+{
+	sqlite3_stmt *stmt = nullptr;
+	if (sqlite3_prepare_v2(db, "INSERT INTO save_imports(mtime_ms, size, ts_ms) VALUES(?1, ?2, ?3);", -1, &stmt, 0) != SQLITE_OK) return false;
+	sqlite3_bind_int64(stmt, 1, import.mtime_ms);
+	sqlite3_bind_int64(stmt, 2, import.size);
+	sqlite3_bind_int64(stmt, 3, sqlite_sram_timestamp_ms());
+	const int rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE;
+}
+
+// If import is given it is recorded in the same transaction as the snapshot.
+static bool sqlite_sram_insert(sqlite3 *db, const std::vector<uint8_t> &data, const sqlite_sram_import_t *import = nullptr)
 {
 	if (!db) return false;
 	if (!sqlite_sram_exec(db, "BEGIN IMMEDIATE;")) return false;
@@ -385,6 +408,7 @@ static bool sqlite_sram_insert(sqlite3 *db, const std::vector<uint8_t> &data)
 	}
 	if (ok && have_tombstones && !sqlite_sram_exec(db, "DELETE FROM snapshots WHERE id IN (SELECT snapshot_id FROM snapshot_tombstones);")) ok = false;
 	if (ok && have_tombstones && !sqlite_sram_exec(db, "DELETE FROM snapshot_tombstones WHERE snapshot_id NOT IN (SELECT id FROM snapshots);")) ok = false;
+	if (ok && import) ok = sqlite_sram_record_import(db, *import);
 	if (ok && !sqlite_sram_exec(db, "COMMIT;")) ok = false;
 
 	if (!ok)
@@ -631,63 +655,327 @@ static bool sqlite_sram_fill_ff(fileTYPE *img, int total_bytes)
 	return FileSeek(img, 0, SEEK_SET);
 }
 
-static bool sqlite_sram_migrate_legacy_save(const char *save_path, const char *db_path)
+static bool sqlite_sram_split_parent_and_name(const char *path, char *parent_out, size_t parent_len, char *name_out, size_t name_len)
+{
+	if (!path || !path[0] || !parent_out || !parent_len || !name_out || !name_len) return false;
+	parent_out[0] = 0;
+	name_out[0] = 0;
+
+	const char *slash = strrchr(path, '/');
+	if (!slash)
+	{
+		snprintf(parent_out, parent_len, ".");
+		snprintf(name_out, name_len, "%s", path);
+		return name_out[0] != 0;
+	}
+
+	if (!slash[1]) return false;
+	const size_t parent_sz = (size_t)(slash - path);
+	if (parent_sz >= parent_len) return false;
+	memcpy(parent_out, path, parent_sz);
+	parent_out[parent_sz] = 0;
+	if (!parent_out[0]) snprintf(parent_out, parent_len, "/");
+	snprintf(name_out, name_len, "%s", slash + 1);
+	return name_out[0] != 0;
+}
+
+static bool sqlite_sram_build_import_paths(const char *save_path,
+	char *import_dir, size_t import_dir_len,
+	char *done_dir, size_t done_dir_len,
+	char *import_save_path, size_t import_save_path_len,
+	char *done_save_path, size_t done_save_path_len)
+{
+	if (!save_path || !save_path[0] || !import_dir || !done_dir || !import_save_path || !done_save_path) return false;
+
+	char parent[2080] = {};
+	char name[256] = {};
+	if (!sqlite_sram_split_parent_and_name(save_path, parent, sizeof(parent), name, sizeof(name))) return false;
+
+	if (snprintf(import_dir, import_dir_len, "%s/import", parent) >= (int)import_dir_len) return false;
+	if (snprintf(done_dir, done_dir_len, "%s/done", import_dir) >= (int)done_dir_len) return false;
+	if (snprintf(import_save_path, import_save_path_len, "%s/%s", import_dir, name) >= (int)import_save_path_len) return false;
+	if (snprintf(done_save_path, done_save_path_len, "%s/%s", done_dir, name) >= (int)done_save_path_len) return false;
+
+	return true;
+}
+
+static bool sqlite_sram_move_import_to_done(const char *import_save_path, const char *done_save_path)
+{
+	if (!import_save_path || !import_save_path[0] || !done_save_path || !done_save_path[0]) return false;
+
+	char full_import_path[2100] = {};
+	char full_done_path[2100] = {};
+	snprintf(full_import_path, sizeof(full_import_path), "%s", getFullPath(import_save_path));
+	snprintf(full_done_path, sizeof(full_done_path), "%s", getFullPath(done_save_path));
+
+	if (!rename(full_import_path, full_done_path)) return true;
+
+	const int first_errno = errno;
+
+	char done_save_path_alt[2080] = {};
+	char full_done_path_alt[2100] = {};
+	snprintf(done_save_path_alt, sizeof(done_save_path_alt), "%s.%lld", done_save_path, (long long)sqlite_sram_timestamp_ms());
+	snprintf(full_done_path_alt, sizeof(full_done_path_alt), "%s", getFullPath(done_save_path_alt));
+	if (!rename(full_import_path, full_done_path_alt)) return true;
+
+	fprintf(stderr, "SQLite SRAM import warning: failed to archive imported save %s -> %s (%s)\n",
+		import_save_path, done_save_path, strerror(first_errno));
+	return false;
+}
+
+static bool sqlite_sram_import_queued_save(const char *save_path, const char *db_path)
 {
 	if (!save_path || !save_path[0] || !db_path || !db_path[0]) return true;
-	if (FileExists(db_path, 0)) return true;
-	if (!FileExists(save_path, 0)) return true;
 
-	fileTYPE legacy_file = {};
-	if (!FileOpenEx(&legacy_file, save_path, O_RDONLY))
+	char import_dir[2080] = {};
+	char done_dir[2080] = {};
+	char import_save_path[2080] = {};
+	char done_save_path[2080] = {};
+	if (!sqlite_sram_build_import_paths(save_path,
+		import_dir, sizeof(import_dir),
+		done_dir, sizeof(done_dir),
+		import_save_path, sizeof(import_save_path),
+		done_save_path, sizeof(done_save_path)))
 	{
-		fprintf(stderr, "SQLite SRAM migration warning: failed to open legacy save %s\n", save_path);
+		fprintf(stderr, "SQLite SRAM import warning: failed to build import paths for %s\n", save_path);
 		return false;
 	}
 
-	if (legacy_file.size < 0 || legacy_file.size > INT_MAX)
+	if (!FileExists(import_save_path, 0)) return true;
+
+	if (!PathIsDir(import_dir, 0) && !FileCreatePath(import_dir))
 	{
-		fprintf(stderr, "SQLite SRAM migration warning: invalid legacy save size %lld for %s\n",
-			(long long)legacy_file.size, save_path);
-		FileClose(&legacy_file);
+		fprintf(stderr, "SQLite SRAM import warning: failed to create import dir %s\n", import_dir);
+		return false;
+	}
+	if (!PathIsDir(done_dir, 0) && !FileCreatePath(done_dir))
+	{
+		fprintf(stderr, "SQLite SRAM import warning: failed to create done dir %s\n", done_dir);
 		return false;
 	}
 
-	const int legacy_size = (int)legacy_file.size;
-	std::vector<uint8_t> legacy_data((size_t)legacy_size);
+	fileTYPE import_file = {};
+	if (!FileOpenEx(&import_file, import_save_path, O_RDONLY))
+	{
+		fprintf(stderr, "SQLite SRAM import warning: failed to open import save %s\n", import_save_path);
+		return false;
+	}
+
+	if (import_file.size < 0 || import_file.size > INT_MAX)
+	{
+		fprintf(stderr, "SQLite SRAM import warning: invalid import save size %lld for %s\n",
+			(long long)import_file.size, import_save_path);
+		FileClose(&import_file);
+		return false;
+	}
+
+	const int import_size = (int)import_file.size;
+	std::vector<uint8_t> import_data((size_t)import_size);
 	bool read_ok = true;
-	if (legacy_size > 0)
+	if (import_size > 0)
 	{
-		const int read_size = FileReadAdv(&legacy_file, legacy_data.data(), legacy_size, -1);
-		read_ok = (read_size == legacy_size);
+		const int read_size = FileReadAdv(&import_file, import_data.data(), import_size, -1);
+		read_ok = (read_size == import_size);
 	}
-	FileClose(&legacy_file);
-
+	FileClose(&import_file);
 	if (!read_ok)
 	{
-		fprintf(stderr, "SQLite SRAM migration warning: failed to read legacy save %s\n", save_path);
+		fprintf(stderr, "SQLite SRAM import warning: failed to read import save %s\n", import_save_path);
 		return false;
 	}
 
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(db_path, &db))
 	{
-		fprintf(stderr, "SQLite SRAM migration warning: failed to open sqlite DB %s\n", db_path);
+		fprintf(stderr, "SQLite SRAM import warning: failed to open sqlite DB %s\n", db_path);
 		return false;
 	}
 
-	bool ok = sqlite_sram_insert(db, legacy_data);
+	const bool inserted = sqlite_sram_insert(db, import_data);
+	sqlite3_close(db);
+	if (!inserted)
+	{
+		fprintf(stderr, "SQLite SRAM import warning: failed to insert import save %s into %s\n", import_save_path, db_path);
+		return false;
+	}
+
+	if (!sqlite_sram_move_import_to_done(import_save_path, done_save_path))
+	{
+		fprintf(stderr, "SQLite SRAM import warning: imported save but failed to move to done folder: %s\n", import_save_path);
+		return false;
+	}
+
+	fprintf(stderr, "SQLite SRAM imported save: %s -> %s (%d bytes)\n", import_save_path, db_path, import_size);
+	return true;
+}
+
+static bool sqlite_sram_query_int64(sqlite3 *db, const char *sql, const sqlite_sram_import_t *import, int64_t *out)
+{
+	sqlite3_stmt *stmt = nullptr;
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) return false;
+	if (import)
+	{
+		sqlite3_bind_int64(stmt, 1, import->mtime_ms);
+		sqlite3_bind_int64(stmt, 2, import->size);
+	}
+	const bool ok = (sqlite3_step(stmt) == SQLITE_ROW);
+	if (ok) *out = sqlite3_column_int64(stmt, 0);
+	sqlite3_finalize(stmt);
+	return ok;
+}
+
+// True if any stored snapshot (tombstoned or not) has exactly this content.
+static bool sqlite_sram_has_content(sqlite3 *db, const std::vector<uint8_t> &data, bool *has)
+{
+	*has = false;
+	sqlite3_stmt *stmt = nullptr;
+	if (sqlite3_prepare_v2(db, "SELECT 1 FROM snapshots WHERE crc32 = ?1 AND sram = ?2 LIMIT 1;", -1, &stmt, 0) != SQLITE_OK) return false;
+	sqlite3_bind_int64(stmt, 1, sqlite_sram_crc32(data.data(), data.size()));
+	sqlite3_bind_blob(stmt, 2, data.data(), (int)data.size(), SQLITE_STATIC);
+	const int rc = sqlite3_step(stmt);
+	*has = (rc == SQLITE_ROW);
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_ROW || rc == SQLITE_DONE;
+}
+
+// Import the plain save file next to the DB, once per version of that file:
+// - a file (mtime + size) that was already imported is never imported again;
+// - with snapshots present, the file must be newer than all of them.
+static bool sqlite_sram_import_save_file(const char *save_path, const char *db_path)
+{
+	char full_path[2100] = {};
+	snprintf(full_path, sizeof(full_path), "%s", getFullPath(save_path));
+
+	struct stat st = {};
+	if (stat(full_path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return true;
+	if (st.st_size > INT_MAX) return false;
+
+	sqlite_sram_import_t import = {};
+	import.mtime_ms = (int64_t)st.st_mtime * 1000;
+	import.size = st.st_size;
+
+	sqlite3 *db = nullptr;
+	if (!sqlite_sram_open_db(db_path, &db)) return false;
+
+	int64_t imported = 0, ever_imported = 0, snapshots = 0, newest_ms = 0;
+	bool ok = sqlite_sram_query_int64(db, "SELECT COUNT(*) FROM save_imports WHERE mtime_ms = ?1 AND size = ?2;", &import, &imported)
+		&& sqlite_sram_query_int64(db, "SELECT COUNT(*) FROM save_imports;", nullptr, &ever_imported)
+		&& sqlite_sram_query_int64(db, "SELECT COUNT(*) FROM snapshots;", nullptr, &snapshots)
+		&& sqlite_sram_query_int64(db, "SELECT COALESCE(MAX(ts_ms), 0) FROM snapshots;", nullptr, &newest_ms);
+
+	if (!ok || imported || (snapshots && import.mtime_ms <= newest_ms))
+	{
+		sqlite3_close(db);
+		return ok;
+	}
+
+	std::vector<uint8_t> data((size_t)st.st_size);
+	fileTYPE file = {};
+	ok = FileOpenEx(&file, save_path, O_RDONLY, 0, 0);
+	if (ok)
+	{
+		ok = (FileReadAdv(&file, data.data(), (int)data.size(), -1) == (int)data.size());
+		FileClose(&file);
+	}
+
+	// DBs from before imports were tracked: the file may already be in the history,
+	// and snapshot times can't be trusted if the clock wasn't set (no RTC).
+	// Otherwise, only skip content that is already the current save.
+	bool known = false;
+	if (ok && snapshots)
+	{
+		ok = ever_imported ? sqlite_sram_latest_matches(db, data, &known) : sqlite_sram_has_content(db, data, &known);
+	}
+
+	if (ok) ok = known ? sqlite_sram_record_import(db, import) : sqlite_sram_insert(db, data, &import);
 	sqlite3_close(db);
 
-	if (!ok)
+	if (ok && !known) fprintf(stderr, "SQLite SRAM imported: %s (%d bytes)\n", save_path, (int)data.size());
+	return ok;
+}
+
+static bool sqlite_sram_write_binary_file(const char *path, const std::vector<uint8_t> &data)
+{
+	if (!path || !path[0]) return false;
+
+	static uint8_t empty = 0;
+	void *ptr = data.empty() ? (void*)&empty : (void*)data.data();
+	const int size = (int)data.size();
+	const int written = FileSave(path, ptr, size);
+	return written == size;
+}
+
+static bool sqlite_sram_export_latest_slot(uint8_t slot)
+{
+	if (slot >= SQLITE_SRAM_MAX_SLOTS) return false;
+
+	sqlite_sram_slot_t &state = g_slots[slot];
+	if (!state.enabled || !state.save_path[0] || !state.db_path[0]) return false;
+
+	std::vector<uint8_t> latest;
+	bool found = false;
+	if (!sqlite_sram_load_latest(state.db_path, 0, latest, &found))
 	{
-		char full_db_path[2100] = {};
-		snprintf(full_db_path, sizeof(full_db_path), "%s", getFullPath(db_path));
-		remove(full_db_path);
-		fprintf(stderr, "SQLite SRAM migration warning: failed to import %s into %s\n", save_path, db_path);
+		fprintf(stderr, "SQLite SRAM export warning: failed to load latest snapshot for %s\n", state.save_path);
+		return false;
+	}
+	if (!found)
+	{
+		fprintf(stderr, "SQLite SRAM export warning: no snapshot rows to export for %s\n", state.save_path);
 		return false;
 	}
 
-	fprintf(stderr, "SQLite SRAM migrated legacy save: %s -> %s (%d bytes)\n", save_path, db_path, legacy_size);
+	char parent[2080] = {};
+	char name[256] = {};
+	if (!sqlite_sram_split_parent_and_name(state.save_path, parent, sizeof(parent), name, sizeof(name)))
+	{
+		fprintf(stderr, "SQLite SRAM export warning: failed splitting save path %s\n", state.save_path);
+		return false;
+	}
+
+	char export_dir[2080] = {};
+	char archive_dir[2080] = {};
+	char export_path[2080] = {};
+	char archive_path[2200] = {};
+	if (snprintf(export_dir, sizeof(export_dir), "%s/export", parent) >= (int)sizeof(export_dir)) return false;
+	if (snprintf(archive_dir, sizeof(archive_dir), "%s/archive", export_dir) >= (int)sizeof(archive_dir)) return false;
+	if (snprintf(export_path, sizeof(export_path), "%s/%s", export_dir, name) >= (int)sizeof(export_path)) return false;
+
+	const char *ext = strrchr(name, '.');
+	const int64_t ts_ms = sqlite_sram_timestamp_ms();
+	if (ext && ext > name && ext[1])
+	{
+		const int stem_len = (int)(ext - name);
+		if (snprintf(archive_path, sizeof(archive_path), "%s/%.*s_%lld%s", archive_dir, stem_len, name, (long long)ts_ms, ext) >= (int)sizeof(archive_path)) return false;
+	}
+	else
+	{
+		if (snprintf(archive_path, sizeof(archive_path), "%s/%s_%lld", archive_dir, name, (long long)ts_ms) >= (int)sizeof(archive_path)) return false;
+	}
+
+	if (!PathIsDir(export_dir, 0) && !FileCreatePath(export_dir))
+	{
+		fprintf(stderr, "SQLite SRAM export warning: failed to create export dir %s\n", export_dir);
+		return false;
+	}
+	if (!PathIsDir(archive_dir, 0) && !FileCreatePath(archive_dir))
+	{
+		fprintf(stderr, "SQLite SRAM export warning: failed to create archive dir %s\n", archive_dir);
+		return false;
+	}
+
+	if (!sqlite_sram_write_binary_file(export_path, latest))
+	{
+		fprintf(stderr, "SQLite SRAM export warning: failed writing export save %s\n", export_path);
+		return false;
+	}
+	if (!sqlite_sram_write_binary_file(archive_path, latest))
+	{
+		fprintf(stderr, "SQLite SRAM export warning: failed writing export archive save %s\n", archive_path);
+		return false;
+	}
+
+	fprintf(stderr, "SQLite SRAM exported: %s and %s (%d bytes)\n", export_path, archive_path, (int)latest.size());
 	return true;
 }
 
@@ -874,6 +1162,7 @@ static void sqlite_sram_try_flush(uint8_t slot)
 	if (!sqlite_sram_read_image(state.img, data))
 	{
 		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
+		state.force_timer = 0;
 		return;
 	}
 
@@ -881,6 +1170,7 @@ static void sqlite_sram_try_flush(uint8_t slot)
 	if (!sqlite_sram_open_db(state.db_path, &db))
 	{
 		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
+		state.force_timer = 0;
 		return;
 	}
 
@@ -893,11 +1183,13 @@ static void sqlite_sram_try_flush(uint8_t slot)
 	if (!ok)
 	{
 		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
+		state.force_timer = 0;
 		return;
 	}
 
 	state.dirty = false;
 	state.flush_timer = 0;
+	state.force_timer = 0;
 
 	if (!unchanged) fprintf(stderr, "SQLite SRAM saved: %s (%d bytes)\n", state.save_path, (int)data.size());
 	else fprintf(stderr, "SQLite SRAM unchanged: %s (%d bytes)\n", state.save_path, (int)data.size());
@@ -909,7 +1201,7 @@ static void sqlite_sram_poll_flush()
 	{
 		sqlite_sram_slot_t &state = g_slots[i];
 		if (!state.enabled || !state.dirty || !state.flush_timer) continue;
-		if (!CheckTimer(state.flush_timer)) continue;
+		if (!CheckTimer(state.flush_timer) && !(state.force_timer && CheckTimer(state.force_timer))) continue;
 		sqlite_sram_try_flush(i);
 	}
 }
@@ -968,9 +1260,15 @@ bool sqlite_sram_mount_virtual(uint8_t slot, const char *save_path, int pre_size
 		fprintf(stderr, "SQLite SRAM warning: DB migration check failed for \"%s\".\n", save_path);
 	}
 
-	if (!sqlite_sram_migrate_legacy_save(save_path, g_slots[slot].db_path))
+	if (!sqlite_sram_import_save_file(save_path, g_slots[slot].db_path))
 	{
-		fprintf(stderr, "SQLite SRAM warning: legacy save migration failed for \"%s\".\n", save_path);
+		fprintf(stderr, "SQLite SRAM warning: save file import failed for \"%s\".\n", save_path);
+	}
+
+	// An explicitly queued save goes last, so it wins.
+	if (!sqlite_sram_import_queued_save(save_path, g_slots[slot].db_path))
+	{
+		fprintf(stderr, "SQLite SRAM warning: queued save import failed for \"%s\".\n", save_path);
 	}
 
 	std::vector<uint8_t> latest;
@@ -1050,34 +1348,6 @@ bool sqlite_sram_mount_virtual(uint8_t slot, const char *save_path, int pre_size
 #endif
 }
 
-bool sqlite_sram_needs_seed(uint8_t slot)
-{
-#if SQLITE_SRAM_SNAPSHOTS
-	if (!sqlite_sram_runtime_enabled() || slot >= SQLITE_SRAM_MAX_SLOTS) return false;
-	// Only when there is no DB at all: an existing DB always wins over the plain file.
-	return g_slots[slot].enabled && !FileExists(g_slots[slot].db_path, 0);
-#else
-	(void)slot;
-	return false;
-#endif
-}
-
-bool sqlite_sram_seed(uint8_t slot, const uint8_t *data, size_t size)
-{
-#if SQLITE_SRAM_SNAPSHOTS
-	if (!sqlite_sram_needs_seed(slot) || !data || !size) return false;
-
-	fileTYPE *img = g_slots[slot].img;
-	if (!img || size > (size_t)img->size) return false;
-	return sqlite_sram_write_image(img, data, size);
-#else
-	(void)slot;
-	(void)data;
-	(void)size;
-	return false;
-#endif
-}
-
 void sqlite_sram_unmount_slot(uint8_t slot)
 {
 #if SQLITE_SRAM_SNAPSHOTS
@@ -1097,8 +1367,11 @@ void sqlite_sram_mark_save_dirty(uint8_t slot)
 	sqlite_sram_slot_t &state = g_slots[slot];
 	if (!state.enabled) return;
 
+	// Saves arrive as many small writes: wait for them to stop instead of
+	// storing every intermediate state.
+	if (!state.dirty) state.force_timer = GetTimer(SQLITE_SRAM_MAX_DEFER_MS);
 	state.dirty = true;
-	if (!state.flush_timer) state.flush_timer = GetTimer(sqlite_sram_interval_ms());
+	state.flush_timer = GetTimer(SQLITE_SRAM_QUIET_MS);
 #else
 	(void)slot;
 #endif
@@ -1112,6 +1385,30 @@ void sqlite_sram_flush_slot(uint8_t slot)
 	sqlite_sram_try_flush(slot);
 #else
 	(void)slot;
+#endif
+}
+
+void sqlite_sram_flush_all()
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	for (int i = 0; i < SQLITE_SRAM_MAX_SLOTS; i++) sqlite_sram_flush_slot(i);
+#endif
+}
+
+bool sqlite_sram_has_save(const char *save_path)
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_runtime_enabled() || !save_path || !save_path[0]) return false;
+
+	char db_path[2080] = {};
+	snprintf(db_path, sizeof(db_path), "%s.sqlite3", save_path);
+
+	std::vector<uint8_t> latest;
+	bool found = false;
+	return sqlite_sram_load_latest(db_path, 0, latest, &found) && found && !latest.empty();
+#else
+	(void)save_path;
+	return false;
 #endif
 }
 
@@ -1244,6 +1541,9 @@ bool sqlite_sram_restore_tagged(int64_t snapshot_id)
 	const int slot = sqlite_sram_find_ui_slot();
 	if (slot < 0) return false;
 
+	// Keep the current save in the history, and below the restored one.
+	sqlite_sram_try_flush((uint8_t)slot);
+
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(g_slots[slot].db_path, &db)) return false;
 	if (!sqlite_sram_exec(db, "BEGIN IMMEDIATE;"))
@@ -1292,6 +1592,9 @@ bool sqlite_sram_restore_tagged(int64_t snapshot_id)
 
 	if (ok) ok = sqlite_sram_exec(db, "COMMIT;");
 	if (!ok) sqlite_sram_exec(db, "ROLLBACK;");
+
+	// The caller reboots: nothing pending may land on top of the restored save.
+	if (ok) g_slots[slot].dirty = false;
 
 	sqlite3_close(db);
 	return ok;
@@ -1355,6 +1658,19 @@ bool sqlite_sram_delete_tagged(int64_t snapshot_id)
 	return ok;
 #else
 	(void)snapshot_id;
+	return false;
+#endif
+}
+
+bool sqlite_sram_export_latest()
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_runtime_enabled()) return false;
+	const int slot = sqlite_sram_find_ui_slot();
+	if (slot < 0) return false;
+	sqlite_sram_try_flush((uint8_t)slot);
+	return sqlite_sram_export_latest_slot((uint8_t)slot);
+#else
 	return false;
 #endif
 }

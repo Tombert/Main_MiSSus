@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS snapshot_tombstones (
 	ts_ms INTEGER NOT NULL
 );
 )__MIG__"},
+	{"202611300001_create_save_imports.sql", R"__MIG__(
+CREATE TABLE IF NOT EXISTS save_imports (
+	id INTEGER PRIMARY KEY,
+	mtime_ms INTEGER NOT NULL,
+	size INTEGER NOT NULL,
+	ts_ms INTEGER NOT NULL
+);
+)__MIG__"},
 };
 
 const size_t g_sqlite_sram_migrations_count = sizeof(g_sqlite_sram_migrations) / sizeof(g_sqlite_sram_migrations[0]);

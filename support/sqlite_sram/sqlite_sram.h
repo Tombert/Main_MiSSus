@@ -19,7 +19,8 @@ bool sqlite_sram_tag_latest(const char *tag);
 int sqlite_sram_list_tagged(sram_store_tagged_snapshot_t *out, int max_items);
 bool sqlite_sram_restore_tagged(int64_t snapshot_id);
 bool sqlite_sram_delete_tagged(int64_t snapshot_id);
-bool sqlite_sram_needs_seed(uint8_t slot);
-bool sqlite_sram_seed(uint8_t slot, const uint8_t *data, size_t size);
+bool sqlite_sram_export_latest();
+void sqlite_sram_flush_all();
+bool sqlite_sram_has_save(const char *save_path);
 
 #endif

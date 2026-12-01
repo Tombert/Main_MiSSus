@@ -305,6 +305,7 @@ enum
 static uint32_t sqlite_sram_tag_entry = UINT32_MAX;
 static uint32_t sqlite_sram_restore_entry = UINT32_MAX;
 static uint32_t sqlite_sram_delete_entry = UINT32_MAX;
+static uint32_t sqlite_sram_export_entry = UINT32_MAX;
 static bool sqlite_sram_delete_mode = false;
 static char sqlite_sram_tag_text[SRAM_STORE_TAG_MAX_LEN] = {};
 static sram_store_tagged_snapshot_t sqlite_sram_tagged_list[63] = {};
@@ -2214,6 +2215,7 @@ void HandleUI(void)
 		sqlite_sram_tag_entry = UINT32_MAX;
 		sqlite_sram_restore_entry = UINT32_MAX;
 		sqlite_sram_delete_entry = UINT32_MAX;
+		sqlite_sram_export_entry = UINT32_MAX;
 		int entry = 0;
 		while(1)
 		{
@@ -2529,12 +2531,18 @@ void HandleUI(void)
 					entry++;
 					selentry++;
 
-					sqlite_sram_delete_entry = selentry;
-					MenuWrite(entry, " Delete tagged SRAM save   \x16", menusub == selentry, 0);
-					menumask = (menumask << 1) | 1;
-					entry++;
-					selentry++;
-				}
+						sqlite_sram_delete_entry = selentry;
+						MenuWrite(entry, " Delete tagged SRAM save   \x16", menusub == selentry, 0);
+						menumask = (menumask << 1) | 1;
+						entry++;
+						selentry++;
+
+						sqlite_sram_export_entry = selentry;
+						MenuWrite(entry, " Export SRAM save          \x16", menusub == selentry, 0);
+						menumask = (menumask << 1) | 1;
+						entry++;
+						selentry++;
+					}
 
 			for (; entry < OsdGetSize() - 1; entry++) MenuWrite(entry, "", 0, 0);
 
@@ -2668,14 +2676,21 @@ void HandleUI(void)
 						menustate = MENU_GENERIC_SRAM_RESTORE1;
 						break;
 					}
-					if (select && menusub == sqlite_sram_delete_entry)
-					{
-						sqlite_sram_delete_mode = true;
-						firstmenu = 0;
-						menusub = 0;
-						menustate = MENU_GENERIC_SRAM_RESTORE1;
-						break;
-					}
+						if (select && menusub == sqlite_sram_delete_entry)
+						{
+							sqlite_sram_delete_mode = true;
+							firstmenu = 0;
+							menusub = 0;
+							menustate = MENU_GENERIC_SRAM_RESTORE1;
+							break;
+						}
+						if (select && menusub == sqlite_sram_export_entry)
+						{
+							if (!sram_store_export_latest()) Info("Failed to export SRAM save", 2000, 0, 0, 0);
+							else Info("SRAM save exported", 1500, 0, 0, 0);
+							menustate = MENU_GENERIC_MAIN1;
+							break;
+						}
 
 			if (manual_submenu == menusub)
 			{

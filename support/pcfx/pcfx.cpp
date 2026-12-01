@@ -7,6 +7,7 @@
 #include "../../hardware.h"
 #include "../../menu.h"
 #include "../arcade/mra_loader.h"
+#include "../sram_store/sram_store.h"
 #include "pcfx.h"
 #include "pcfx_cd.h"
 
@@ -55,7 +56,7 @@ static void mount_backup()
 {
 	char path[1024];
 	save_path(path, sizeof(path), game_name[0] ? game_name : "backup", ".sav");
-	if (game_name[0] && !FileExists(path)) make_empty_backup(path);
+	if (game_name[0] && !FileExists(path) && !sram_store_has_save(path)) make_empty_backup(path);
 	user_io_set_index(PCFX_SLOT_BACKUP);
 	user_io_file_mount(path, PCFX_SLOT_BACKUP, 1, BACKUP_SIZE);
 	StoreIdx_S(PCFX_SLOT_BACKUP, path);

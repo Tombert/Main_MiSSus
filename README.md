@@ -48,7 +48,7 @@ By utilizing SQLite's ACID guarantees and Copy-on-Write semantics, SRAM backups 
 - On-screen keyboard to avoid having to lug out a USB keyboard to type things. 
 - Notification icon on top right corner to show things are saving. 
 - `.sav` file import/export. 
-  - Import is already supported if a `.sav` file exists and a `.sqlite3` file does not.  The save will be imported directly into the database. 
+  - A `.sav` file is imported automatically, once, when the game is loaded: if there is no history yet, or if the file is newer than everything in the database. Copying over a newer `.sav` imports that one once too. The file itself is never modified. 
 - Oodles more things as I think of them. 
 
 
