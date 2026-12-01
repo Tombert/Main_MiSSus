@@ -9,7 +9,7 @@ void sram_store_reset()
 
 void sram_store_before_mount(uint8_t slot)
 {
-	sqlite_sram_flush_slot(slot);
+	sqlite_sram_flush_slot_sync(slot);
 	sqlite_sram_unmount_slot(slot);
 }
 
@@ -36,6 +36,11 @@ void sram_store_flush(uint8_t slot)
 void sram_store_flush_all()
 {
 	sqlite_sram_flush_all();
+}
+
+bool sram_store_busy()
+{
+	return sqlite_sram_busy();
 }
 
 bool sram_store_has_save(const char *save_path)

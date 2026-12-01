@@ -9,7 +9,15 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <atomic>
 #include <vector>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 
 #include "support/sqlite_sram/sqlite_sram.h"
 #include "support/sqlite_sram/migrations.h"
@@ -255,12 +263,10 @@ static bool sqlite_sram_prepare_db(sqlite3 *db)
 	return sqlite_sram_apply_migrations(db);
 }
 
-static bool sqlite_sram_open_db(const char *db_path, sqlite3 **db)
+// Takes an absolute path: getFullPath() uses a shared buffer and is main thread only.
+static bool sqlite_sram_open_db_full(const char *full_db_path, sqlite3 **db)
 {
-	if (!db_path || !db_path[0] || !db) return false;
-
-	char full_db_path[2100] = {};
-	snprintf(full_db_path, sizeof(full_db_path), "%s", getFullPath(db_path));
+	if (!full_db_path || !full_db_path[0] || !db) return false;
 
 	sqlite3 *tmp_db = nullptr;
 	int rc = sqlite3_open_v2(full_db_path, &tmp_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
@@ -280,6 +286,15 @@ static bool sqlite_sram_open_db(const char *db_path, sqlite3 **db)
 
 	*db = tmp_db;
 	return true;
+}
+
+static bool sqlite_sram_open_db(const char *db_path, sqlite3 **db)
+{
+	if (!db_path || !db_path[0] || !db) return false;
+
+	char full_db_path[2100] = {};
+	snprintf(full_db_path, sizeof(full_db_path), "%s", getFullPath(db_path));
+	return sqlite_sram_open_db_full(full_db_path, db);
 }
 
 static bool sqlite_sram_latest_matches(sqlite3 *db, const std::vector<uint8_t> &data, bool *matches)
@@ -1156,48 +1171,198 @@ static void sqlite_sram_poll_export_trigger()
 	fprintf(stderr, "SQLite SRAM autosave trigger fired: opt=%s label=%s\n", g_autosave.opt, g_autosave.label);
 }
 
-static void sqlite_sram_try_flush(uint8_t slot)
+// Background writer.
+//
+// Commits take long enough on the SD card to make CD based cores skip, so they run
+// on their own thread. One producer (main thread) and one consumer (the writer), so a
+// ring with atomic counters is enough: queueing a save never waits for the writer.
+//
+//   g_job_head  jobs queued     written by main
+//   g_job_done  jobs finished   written by the writer
+//   g_job_reap  results taken   main only
+//
+// The writer owns entries [done, head), main owns all others.
+#define SQLITE_SRAM_JOBS      8
+#define SQLITE_SRAM_DRAIN_MS  20000
+
+struct sqlite_sram_job_t
+{
+	uint8_t slot = 0;
+	bool ok = false;
+	char db_path[2080] = {};
+	char full_db_path[2100] = {};
+	std::vector<uint8_t> data;
+};
+
+static sqlite_sram_job_t g_jobs[SQLITE_SRAM_JOBS];
+static std::atomic<uint32_t> g_job_head(0);
+static std::atomic<uint32_t> g_job_done(0);
+static uint32_t g_job_reap = 0;
+static sem_t g_job_sem;
+static bool g_writer_started = false;
+static bool g_writer_failed = false;
+
+static void sqlite_sram_run_job(sqlite_sram_job_t &job)
+{
+	sqlite3 *db = nullptr;
+	bool unchanged = false;
+
+	job.ok = sqlite_sram_open_db_full(job.full_db_path, &db);
+	if (job.ok)
+	{
+		job.ok = sqlite_sram_latest_matches(db, job.data, &unchanged);
+		if (job.ok && !unchanged) job.ok = sqlite_sram_insert(db, job.data);
+		sqlite3_close(db);
+	}
+
+	fprintf(stderr, "SQLite SRAM %s: %s (%d bytes)\n", !job.ok ? "save failed" : unchanged ? "unchanged" : "saved",
+		job.db_path, (int)job.data.size());
+}
+
+static void *sqlite_sram_writer(void *)
+{
+	setpriority(PRIO_PROCESS, syscall(SYS_gettid), 10);
+
+	while (true)
+	{
+		while (sem_wait(&g_job_sem) < 0) {}
+
+		const uint32_t done = g_job_done.load(std::memory_order_relaxed);
+		if (done == g_job_head.load(std::memory_order_acquire)) continue;
+
+		sqlite_sram_run_job(g_jobs[done % SQLITE_SRAM_JOBS]);
+		g_job_done.store(done + 1, std::memory_order_release);
+	}
+	return nullptr;
+}
+
+static bool sqlite_sram_start_writer()
+{
+	if (g_writer_started) return true;
+	if (g_writer_failed) return false;
+
+	// Core #0: main spins on core #1.
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+	// Leave signals to the main thread.
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+
+	pthread_t thread;
+	g_writer_started = !sem_init(&g_job_sem, 0, 0) && !pthread_create(&thread, &attr, sqlite_sram_writer, nullptr);
+	pthread_sigmask(SIG_SETMASK, &old, nullptr);
+	pthread_attr_destroy(&attr);
+
+	if (!g_writer_started)
+	{
+		g_writer_failed = true;
+		fprintf(stderr, "SQLite SRAM warning: can't start the writer thread, saving on the main thread.\n");
+	}
+	return g_writer_started;
+}
+
+static bool sqlite_sram_jobs_pending()
+{
+	return g_job_done.load(std::memory_order_acquire) != g_job_head.load(std::memory_order_relaxed);
+}
+
+// Take the results of finished jobs. A failed save becomes dirty again and is retried.
+static void sqlite_sram_reap()
+{
+	const uint32_t done = g_job_done.load(std::memory_order_acquire);
+	for (; g_job_reap != done; g_job_reap++)
+	{
+		sqlite_sram_job_t &job = g_jobs[g_job_reap % SQLITE_SRAM_JOBS];
+		std::vector<uint8_t>().swap(job.data);
+		if (job.ok) continue;
+
+		sqlite_sram_slot_t &state = g_slots[job.slot];
+		if (!state.enabled || strcmp(state.db_path, job.db_path)) continue; // another save is mounted by now
+		state.dirty = true;
+		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
+		state.force_timer = 0;
+	}
+}
+
+// Wait for all queued saves. Needed wherever main uses a DB itself or is about to exit.
+static bool sqlite_sram_drain()
+{
+	if (sqlite_sram_jobs_pending())
+	{
+		const unsigned long timeout = GetTimer(SQLITE_SRAM_DRAIN_MS);
+		while (sqlite_sram_jobs_pending())
+		{
+			if (CheckTimer(timeout))
+			{
+				fprintf(stderr, "SQLite SRAM warning: timeout waiting for the writer.\n");
+				sqlite_sram_reap();
+				return false;
+			}
+			usleep(1000);
+		}
+	}
+	sqlite_sram_reap();
+	return true;
+}
+
+// Queue the slot's save if it is dirty, without waiting.
+static void sqlite_sram_queue_flush(uint8_t slot)
 {
 	if (slot >= SQLITE_SRAM_MAX_SLOTS) return;
 
 	sqlite_sram_slot_t &state = g_slots[slot];
 	if (!state.enabled || !state.dirty || !state.img) return;
 
-	std::vector<uint8_t> data;
-	if (!sqlite_sram_read_image(state.img, data))
+	sqlite_sram_reap();
+
+	const uint32_t head = g_job_head.load(std::memory_order_relaxed);
+	if (head - g_job_reap >= SQLITE_SRAM_JOBS)
+	{
+		// Writer is behind. Stay dirty, try again soon with what is current by then.
+		state.flush_timer = GetTimer(SQLITE_SRAM_QUIET_MS);
+		state.force_timer = 0;
+		return;
+	}
+
+	sqlite_sram_job_t &job = g_jobs[head % SQLITE_SRAM_JOBS];
+	if (!sqlite_sram_read_image(state.img, job.data))
 	{
 		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
 		state.force_timer = 0;
 		return;
 	}
 
-	sqlite3 *db = nullptr;
-	if (!sqlite_sram_open_db(state.db_path, &db))
-	{
-		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
-		state.force_timer = 0;
-		return;
-	}
-
-	bool ok = true;
-	bool unchanged = false;
-	if (ok) ok = sqlite_sram_latest_matches(db, data, &unchanged);
-	if (ok && !unchanged) ok = sqlite_sram_insert(db, data);
-	sqlite3_close(db);
-
-	if (!ok)
-	{
-		state.flush_timer = GetTimer(SQLITE_SRAM_RETRY_MS);
-		state.force_timer = 0;
-		return;
-	}
+	job.slot = slot;
+	job.ok = false;
+	snprintf(job.db_path, sizeof(job.db_path), "%s", state.db_path);
+	snprintf(job.full_db_path, sizeof(job.full_db_path), "%s", getFullPath(state.db_path));
 
 	state.dirty = false;
 	state.flush_timer = 0;
 	state.force_timer = 0;
 
-	if (!unchanged) fprintf(stderr, "SQLite SRAM saved: %s (%d bytes)\n", state.save_path, (int)data.size());
-	else fprintf(stderr, "SQLite SRAM unchanged: %s (%d bytes)\n", state.save_path, (int)data.size());
+	const bool threaded = sqlite_sram_start_writer();
+	if (!threaded) sqlite_sram_run_job(job);
+	g_job_head.store(head + 1, std::memory_order_release);
+	if (threaded) sem_post(&g_job_sem);
+	else g_job_done.store(head + 1, std::memory_order_release);
+}
+
+// Queue the slot's save if it is dirty and wait until everything is stored.
+static bool sqlite_sram_flush_sync(uint8_t slot)
+{
+	// make sure there is room, so the save can't be left out
+	if (slot < SQLITE_SRAM_MAX_SLOTS && g_slots[slot].dirty && !sqlite_sram_drain()) return false;
+	sqlite_sram_queue_flush(slot);
+	return sqlite_sram_drain();
 }
 
 static void sqlite_sram_poll_flush()
@@ -1207,7 +1372,7 @@ static void sqlite_sram_poll_flush()
 		sqlite_sram_slot_t &state = g_slots[i];
 		if (!state.enabled || !state.dirty || !state.flush_timer) continue;
 		if (!CheckTimer(state.flush_timer) && !(state.force_timer && CheckTimer(state.force_timer))) continue;
-		sqlite_sram_try_flush(i);
+		sqlite_sram_queue_flush(i);
 	}
 }
 
@@ -1253,6 +1418,8 @@ bool sqlite_sram_mount_virtual(uint8_t slot, const char *save_path, int pre_size
 	if (!sqlite_sram_runtime_enabled()) return false;
 	if (slot >= SQLITE_SRAM_MAX_SLOTS || !save_path || !save_path[0] || !img) return false;
 
+	// The same save may still be on its way to the DB.
+	sqlite_sram_drain();
 	sqlite_sram_configure_slot(slot, img, save_path);
 
 	char tmp_path[64] = {};
@@ -1393,16 +1560,40 @@ void sqlite_sram_flush_slot(uint8_t slot)
 #if SQLITE_SRAM_SNAPSHOTS
 	if (!sqlite_sram_runtime_enabled()) return;
 	if (slot >= SQLITE_SRAM_MAX_SLOTS) return;
-	sqlite_sram_try_flush(slot);
+	sqlite_sram_queue_flush(slot);
 #else
 	(void)slot;
+#endif
+}
+
+void sqlite_sram_flush_slot_sync(uint8_t slot)
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_runtime_enabled()) return;
+	if (slot >= SQLITE_SRAM_MAX_SLOTS || !g_slots[slot].enabled) return;
+	sqlite_sram_flush_sync(slot);
+#else
+	(void)slot;
+#endif
+}
+
+bool sqlite_sram_busy()
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	return sqlite_sram_jobs_pending();
+#else
+	return false;
 #endif
 }
 
 void sqlite_sram_flush_all()
 {
 #if SQLITE_SRAM_SNAPSHOTS
-	for (int i = 0; i < SQLITE_SRAM_MAX_SLOTS; i++) sqlite_sram_flush_slot(i);
+	for (int i = 0; i < SQLITE_SRAM_MAX_SLOTS; i++)
+	{
+		if (g_slots[i].enabled && g_slots[i].dirty) sqlite_sram_flush_sync(i);
+	}
+	sqlite_sram_drain();
 #endif
 }
 
@@ -1410,6 +1601,8 @@ bool sqlite_sram_has_save(const char *save_path)
 {
 #if SQLITE_SRAM_SNAPSHOTS
 	if (!sqlite_sram_runtime_enabled() || !save_path || !save_path[0]) return false;
+
+	sqlite_sram_drain();
 
 	char db_path[2080] = {};
 	snprintf(db_path, sizeof(db_path), "%s.sqlite3", save_path);
@@ -1427,6 +1620,7 @@ void sqlite_sram_poll()
 {
 #if SQLITE_SRAM_SNAPSHOTS
 	if (!sqlite_sram_runtime_enabled()) return;
+	sqlite_sram_reap();
 	sqlite_sram_poll_export_trigger();
 	sqlite_sram_poll_flush();
 #endif
@@ -1511,7 +1705,7 @@ bool sqlite_sram_tag_latest(const char *tag)
 	const int slot = sqlite_sram_find_ui_slot();
 	if (slot < 0) return false;
 
-	sqlite_sram_try_flush((uint8_t)slot);
+	sqlite_sram_flush_sync((uint8_t)slot);
 
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(g_slots[slot].db_path, &db)) return false;
@@ -1560,6 +1754,8 @@ int sqlite_sram_list_tagged(sram_store_tagged_snapshot_t *out, int max_items)
 
 	const int slot = sqlite_sram_find_ui_slot();
 	if (slot < 0) return 0;
+
+	sqlite_sram_drain();
 
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(g_slots[slot].db_path, &db)) return 0;
@@ -1614,7 +1810,7 @@ bool sqlite_sram_restore_tagged(int64_t snapshot_id)
 	if (slot < 0) return false;
 
 	// Keep the current save in the history, and below the restored one.
-	sqlite_sram_try_flush((uint8_t)slot);
+	if (!sqlite_sram_flush_sync((uint8_t)slot)) return false;
 
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(g_slots[slot].db_path, &db)) return false;
@@ -1684,6 +1880,8 @@ bool sqlite_sram_delete_tagged(int64_t snapshot_id)
 	const int slot = sqlite_sram_find_ui_slot();
 	if (slot < 0) return false;
 
+	sqlite_sram_drain();
+
 	sqlite3 *db = nullptr;
 	if (!sqlite_sram_open_db(g_slots[slot].db_path, &db)) return false;
 	if (!sqlite_sram_exec(db, "BEGIN IMMEDIATE;"))
@@ -1740,7 +1938,7 @@ bool sqlite_sram_export_latest()
 	if (!sqlite_sram_runtime_enabled()) return false;
 	const int slot = sqlite_sram_find_ui_slot();
 	if (slot < 0) return false;
-	sqlite_sram_try_flush((uint8_t)slot);
+	sqlite_sram_flush_sync((uint8_t)slot);
 	return sqlite_sram_export_latest_slot((uint8_t)slot);
 #else
 	return false;

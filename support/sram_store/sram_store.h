@@ -22,6 +22,7 @@ void sram_store_after_write(uint8_t slot);
 void sram_store_mark_dirty(uint8_t slot);
 void sram_store_flush(uint8_t slot);
 void sram_store_flush_all();
+bool sram_store_busy();
 bool sram_store_has_save(const char *save_path);
 void sram_store_poll();
 bool sram_store_ui_available();

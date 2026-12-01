@@ -2619,7 +2619,7 @@ void HandleUI(void)
 			arcade_nvm_save();
 		}
 
-		if (menu_save_timer && !CheckTimer(menu_save_timer))
+		if ((menu_save_timer && !CheckTimer(menu_save_timer)) || sram_store_busy())
 		{
 			for (int i = 0; i < 16; i++) OsdWrite(m++);
 			OsdWrite(8, "          Saving...");
@@ -2636,7 +2636,7 @@ void HandleUI(void)
 			menu_save_timer = 0;
 			menustate = MENU_NONE1;
 		}
-		else if (menu_save_timer && CheckTimer(menu_save_timer))
+		else if ((!menu_save_timer || CheckTimer(menu_save_timer)) && !sram_store_busy())
 		{
 			menu_save_timer = 0;
 			menustate = parentstate + 1;
