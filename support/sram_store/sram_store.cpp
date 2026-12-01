@@ -53,6 +53,21 @@ bool sram_store_ui_available()
 	return sqlite_sram_ui_available();
 }
 
+int sram_store_ui_count()
+{
+	return sqlite_sram_ui_count();
+}
+
+void sram_store_ui_next()
+{
+	sqlite_sram_ui_next();
+}
+
+void sram_store_ui_label(char *out, size_t out_size)
+{
+	sqlite_sram_ui_label(out, out_size);
+}
+
 bool sram_store_tag_latest(const char *tag)
 {
 	return sqlite_sram_tag_latest(tag);

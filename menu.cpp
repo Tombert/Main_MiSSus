@@ -302,6 +302,7 @@ enum
 	MENU_SYSTEM_SUB_REBOOT,
 	MENU_SYSTEM_SUB_EXIT
 };
+static uint32_t sqlite_sram_slot_entry = UINT32_MAX;
 static uint32_t sqlite_sram_tag_entry = UINT32_MAX;
 static uint32_t sqlite_sram_restore_entry = UINT32_MAX;
 static uint32_t sqlite_sram_delete_entry = UINT32_MAX;
@@ -2212,6 +2213,7 @@ void HandleUI(void)
 		hdmask = spi_uio_cmd16(UIO_GET_OSDMASK, 0);
 		user_io_read_confstr();
 		uint32_t s_entry = 0;
+		sqlite_sram_slot_entry = UINT32_MAX;
 		sqlite_sram_tag_entry = UINT32_MAX;
 		sqlite_sram_restore_entry = UINT32_MAX;
 		sqlite_sram_delete_entry = UINT32_MAX;
@@ -2519,6 +2521,18 @@ void HandleUI(void)
 
 				if (!page && sram_store_ui_available())
 				{
+					if (sram_store_ui_count() > 1)
+					{
+						char label[21];
+						sram_store_ui_label(label, sizeof(label));
+						snprintf(s, sizeof(s), " SRAM: %s", label);
+						sqlite_sram_slot_entry = selentry;
+						MenuWrite(entry, s, menusub == selentry, 0);
+						menumask = (menumask << 1) | 1;
+						entry++;
+						selentry++;
+					}
+
 					sqlite_sram_tag_entry = selentry;
 					MenuWrite(entry, " Tag latest SRAM snapshot  \x16", menusub == selentry, 0);
 					menumask = (menumask << 1) | 1;
@@ -2662,6 +2676,12 @@ void HandleUI(void)
 				select = 1;
 			}
 
+				if (select && menusub == sqlite_sram_slot_entry)
+				{
+					sram_store_ui_next();
+					menustate = MENU_GENERIC_MAIN1;
+					break;
+				}
 				if (select && menusub == sqlite_sram_tag_entry)
 				{
 					sqlite_sram_tag_text[0] = 0;
@@ -3018,6 +3038,13 @@ void HandleUI(void)
 			m = 0;
 			OsdWrite(m++);
 			OsdWrite(m++, " Enter name for latest save");
+			if (sram_store_ui_count() > 1)
+			{
+				char label[21];
+				sram_store_ui_label(label, sizeof(label));
+				snprintf(s, sizeof(s), " of %s", label);
+				OsdWrite(m++, s);
+			}
 			OsdWrite(m++);
 			snprintf(s, sizeof(s), " %s", sqlite_sram_tag_text);
 			if (strlen(s) < 28) strcat(s, "_");
@@ -3089,6 +3116,14 @@ void HandleUI(void)
 				menumask = 0;
 
 					OsdSetTitle(sqlite_sram_delete_mode ? "Delete Tagged SRAM" : "Restore Tagged SRAM", 0);
+
+				if (sram_store_ui_count() > 1)
+				{
+					char label[21];
+					sram_store_ui_label(label, sizeof(label));
+					snprintf(s, sizeof(s), " %s:", label);
+					MenuWrite(entry++, s, 0, 1);
+				}
 
 				if (!sqlite_sram_tagged_count)
 				{

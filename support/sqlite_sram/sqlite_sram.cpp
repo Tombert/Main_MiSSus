@@ -1,5 +1,7 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <limits.h>
 #include <ctype.h>
@@ -12,6 +14,7 @@
 #include "support/sqlite_sram/sqlite_sram.h"
 #include "support/sqlite_sram/migrations.h"
 #include "support/sram_store/sram_store.h"
+#include "support/n64/n64.h"
 
 #include "cfg.h"
 #include "hardware.h"
@@ -51,6 +54,7 @@ struct sqlite_sram_autosave_t
 
 static sqlite_sram_slot_t g_slots[SQLITE_SRAM_MAX_SLOTS] = {};
 static sqlite_sram_autosave_t g_autosave = {};
+static int g_ui_slot = -1; // save the menus act on, -1: first one
 
 static uint32_t sqlite_sram_interval_ms()
 {
@@ -1001,6 +1005,7 @@ static void sqlite_sram_configure_slot(uint8_t slot, fileTYPE *img, const char *
 
 	sqlite_sram_slot_t &state = g_slots[slot];
 	memset(&state, 0, sizeof(state));
+	if (g_ui_slot == slot) g_ui_slot = -1;
 	state.img = img;
 
 	if (!save_path || !save_path[0]) return;
@@ -1206,13 +1211,18 @@ static void sqlite_sram_poll_flush()
 	}
 }
 
+static bool sqlite_sram_ui_slot_usable(int slot)
+{
+	return slot >= 0 && slot < SQLITE_SRAM_MAX_SLOTS && g_slots[slot].enabled && g_slots[slot].db_path[0];
+}
+
 static int sqlite_sram_find_ui_slot()
 {
+	if (sqlite_sram_ui_slot_usable(g_ui_slot)) return g_ui_slot;
+
 	for (int i = 0; i < SQLITE_SRAM_MAX_SLOTS; i++)
 	{
-		if (!g_slots[i].enabled) continue;
-		if (!g_slots[i].db_path[0]) continue;
-		return i;
+		if (sqlite_sram_ui_slot_usable(i)) return i;
 	}
 	return -1;
 }
@@ -1233,6 +1243,7 @@ void sqlite_sram_reset()
 #if SQLITE_SRAM_SNAPSHOTS
 	memset(g_slots, 0, sizeof(g_slots));
 	memset(&g_autosave, 0, sizeof(g_autosave));
+	g_ui_slot = -1;
 #endif
 }
 
@@ -1428,6 +1439,67 @@ bool sqlite_sram_ui_available()
 	return sqlite_sram_find_ui_slot() >= 0;
 #else
 	return false;
+#endif
+}
+
+int sqlite_sram_ui_count()
+{
+	int count = 0;
+#if SQLITE_SRAM_SNAPSHOTS
+	if (!sqlite_sram_runtime_enabled()) return 0;
+	for (int i = 0; i < SQLITE_SRAM_MAX_SLOTS; i++) count += sqlite_sram_ui_slot_usable(i);
+#endif
+	return count;
+}
+
+void sqlite_sram_ui_next()
+{
+#if SQLITE_SRAM_SNAPSHOTS
+	const int cur = sqlite_sram_find_ui_slot();
+	if (cur < 0) return;
+	for (int i = 1; i <= SQLITE_SRAM_MAX_SLOTS; i++)
+	{
+		const int slot = (cur + i) % SQLITE_SRAM_MAX_SLOTS;
+		if (!sqlite_sram_ui_slot_usable(slot)) continue;
+		g_ui_slot = slot;
+		return;
+	}
+#endif
+}
+
+void sqlite_sram_ui_label(char *out, size_t out_size)
+{
+	if (!out || !out_size) return;
+	out[0] = 0;
+#if SQLITE_SRAM_SNAPSHOTS
+	const int slot = sqlite_sram_find_ui_slot();
+	if (slot < 0) return;
+
+	const char *path = g_slots[slot].save_path;
+	const char *name = strrchr(path, '/');
+	name = name ? name + 1 : path;
+
+	if (is_n64())
+	{
+		const char *ext = strrchr(name, '.');
+		if (ext && !strcasecmp(ext, ".cpk"))
+		{
+			// "<game>_<controller>.cpk"
+			const char *num = strrchr(name, '_');
+			snprintf(out, out_size, "Controller Pak %d", num ? atoi(num + 1) : slot);
+			return;
+		}
+		// The Transfer Pak uses the Game Boy game's own .sav, if one is loaded.
+		if (ext && (!strcasecmp(ext, ".tpk") || !strcasecmp(ext, ".sav")))
+		{
+			snprintf(out, out_size, "Transfer Pak");
+			return;
+		}
+		snprintf(out, out_size, "Cartridge");
+		return;
+	}
+
+	snprintf(out, out_size, "%s", name);
 #endif
 }
 
